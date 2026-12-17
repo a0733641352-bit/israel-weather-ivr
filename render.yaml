@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: israel-weather-ivr
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: WHISPER_MODEL_SIZE
+        value: tiny
+      - key: VOICE_MODE
+        value: record
+      - key: YEMOT_RECORD_PATH
+        value: /weather_rec
+      - key: WARMUP_WHISPER
+        value: "0"
+      - key: ALLOWED_COUNTRY_CODES
+        value: IL
+      - key: LOG_LEVEL
+        value: INFO
+      - key: YEMOT_TOKEN        # מספר_מערכת:סיסמה - מזינים ידנית ב-Dashboard
+        sync: false
