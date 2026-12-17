@@ -1,0 +1,6 @@
+; דוגמת הגדרה לשלוחת API בימות המשיח
+; החלף את כתובת השרת בכתובת Render לאחר פריסה
+type=api
+api_link=https://YOUR-RENDER-SERVICE.onrender.com/yemot/weather
+; אם רוצים לשלוח POST במקום GET, הוסף:
+; api_url_post=yes
