@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.pytest_cache/
+.mypy_cache/
+*.wav
+*.gsm
+*.log
+.DS_Store
+.idea/
+.vscode/
