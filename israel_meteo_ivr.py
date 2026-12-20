@@ -513,7 +513,7 @@ FLASH_SETS: Dict[str, Tuple[str, List[str]]] = {
 
 
 class IsraelWeatherEngine:
-    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    FORECAST_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
     GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
     CURRENT = "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m"
     DAILY = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
@@ -525,13 +525,13 @@ class IsraelWeatherEngine:
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(8.0, connect=4.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            headers={"User-Agent": "israel-meteo-ivr/1.0"},
+            headers={"User-Agent": "israel-weather-ivr/1.1 (https://github.com/a0733641352-bit/israel-weather-ivr)"},
         )
         env = os.getenv("ALLOWED_COUNTRY_CODES", "IL")
         self.allowed = {c.strip().upper() for c in (allowed_countries or env.split(",")) if c.strip()}
-        # Cache longer to reduce pressure on the free Open-Meteo endpoint.
-        self.weather_cache: TTLCache = TTLCache(maxsize=2048, ttl=1800)
-        self.records_cache: TTLCache = TTLCache(maxsize=4, ttl=1800)
+        # MET Norway asks clients outside the Nordic region not to repeat identical requests within 3 hours.
+        self.weather_cache: TTLCache = TTLCache(maxsize=2048, ttl=10800)
+        self.records_cache: TTLCache = TTLCache(maxsize=4, ttl=10800)
         # Serialize forecast requests: simultaneous calls must not burst the API.
         self._weather_lock = asyncio.Lock()
         self.geo_cache: LRUCache = LRUCache(maxsize=5000)
@@ -610,46 +610,114 @@ class IsraelWeatherEngine:
         return place
 
     # ── שליפת מזג אוויר ──
-    async def _request_forecast(self, places: Sequence[Place]) -> List[dict]:
-        params = {
-            "latitude": ",".join(f"{p.lat:.4f}" for p in places),
-            "longitude": ",".join(f"{p.lon:.4f}" for p in places),
-            "current": self.CURRENT, "daily": self.DAILY,
-            "timezone": "Asia/Jerusalem", "forecast_days": 5,
-            "wind_speed_unit": "kmh", "temperature_unit": "celsius",
+    @staticmethod
+    def _symbol_to_wmo(symbol: str) -> int:
+        code = (symbol or "").lower().split("_")[0]
+        return {
+            "clearsky": 0, "fair": 1, "partlycloudy": 2, "cloudy": 3,
+            "fog": 45, "lightrain": 61, "rain": 63, "heavyrain": 65,
+            "lightsleet": 66, "sleet": 66, "heavysleet": 67,
+            "lightsnow": 71, "snow": 73, "heavysnow": 75,
+            "lightrainshowers": 80, "rainshowers": 81, "heavyrainshowers": 82,
+            "lightsnowshowers": 85, "snowshowers": 86,
+            "thunderstorm": 95, "heavythunderstorm": 99,
+        }.get(code, 3)
+
+    @classmethod
+    def _normalize_met_forecast(cls, place: Place, payload: dict) -> dict:
+        from zoneinfo import ZoneInfo
+        from collections import defaultdict
+
+        series = payload.get("properties", {}).get("timeseries") or []
+        if not series:
+            raise ValueError("MET Norway returned an empty timeseries")
+
+        parsed = []
+        for item in series:
+            stamp = dt.datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
+            local_stamp = stamp.astimezone(ZoneInfo("Asia/Jerusalem"))
+            data = item.get("data", {})
+            instant = data.get("instant", {}).get("details", {})
+            period = (data.get("next_1_hours") or data.get("next_6_hours")
+                      or data.get("next_12_hours") or {})
+            symbol = period.get("summary", {}).get("symbol_code", "")
+            parsed.append((local_stamp, instant, cls._symbol_to_wmo(symbol)))
+
+        now = dt.datetime.now(ZoneInfo("Asia/Jerusalem"))
+        current_row = min(parsed, key=lambda row: abs((row[0] - now).total_seconds()))
+        _, instant, current_code = current_row
+        grouped = defaultdict(list)
+        for row in parsed:
+            grouped[row[0].date()].append(row)
+
+        dates = sorted(grouped)[:5]
+        daily = {"time": [], "weather_code": [], "temperature_2m_max": [],
+                 "temperature_2m_min": [], "precipitation_probability_max": []}
+        for day in dates:
+            rows = grouped[day]
+            temps = [float(x[1]["air_temperature"]) for x in rows
+                     if x[1].get("air_temperature") is not None]
+            if not temps:
+                continue
+            noon = min(rows, key=lambda row: abs(row[0].hour - 12))
+            daily["time"].append(day.isoformat())
+            daily["weather_code"].append(noon[2])
+            daily["temperature_2m_max"].append(max(temps))
+            daily["temperature_2m_min"].append(min(temps))
+            daily["precipitation_probability_max"].append(None)
+
+        return {
+            "current": {
+                "temperature_2m": instant.get("air_temperature", 0),
+                "apparent_temperature": instant.get("apparent_air_temperature",
+                                                     instant.get("air_temperature", 0)),
+                "relative_humidity_2m": instant.get("relative_humidity", 0),
+                "weather_code": current_code,
+                "wind_speed_10m": float(instant.get("wind_speed", 0)) * 3.6,
+                "wind_gusts_10m": float(instant.get("wind_speed_of_gust",
+                                                     instant.get("wind_speed", 0))) * 3.6,
+            },
+            "daily": daily,
         }
-        last_exc: Optional[Exception] = None
-        # 429 is a rate-limit response. A 200ms retry only creates another
-        # request during the same limit window, so use bounded backoff.
-        for attempt in range(3):
-            try:
-                r = await self._client.get(self.FORECAST_URL, params=params)
-                if r.status_code == 429:
-                    retry_after = r.headers.get("Retry-After")
-                    try:
-                        delay = float(retry_after) if retry_after else (2 ** (attempt + 1))
-                    except (TypeError, ValueError):
-                        delay = 2 ** (attempt + 1)
-                    last_exc = httpx.HTTPStatusError(
-                        "Open-Meteo rate limit (429)", request=r.request, response=r)
-                    if attempt < 2:
-                        await asyncio.sleep(min(max(delay, 2.0), 12.0))
-                        continue
+
+    async def _request_forecast(self, places: Sequence[Place]) -> List[dict]:
+        # MET Norway asks clients outside the Nordic region not to repeat
+        # identical requests within three hours; calls are serialized and cached.
+        normalized = []
+        for place in places:
+            params = {"lat": f"{place.lat:.4f}", "lon": f"{place.lon:.4f}"}
+            last_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    response = await self._client.get(self.FORECAST_URL, params=params)
+                    if response.status_code == 429:
+                        retry = response.headers.get("Retry-After")
+                        try:
+                            delay = float(retry) if retry else 30.0 * (attempt + 1)
+                        except (TypeError, ValueError):
+                            delay = 30.0 * (attempt + 1)
+                        last_exc = httpx.HTTPStatusError(
+                            "MET Norway rate limit (429)", request=response.request,
+                            response=response)
+                        if attempt < 2:
+                            await asyncio.sleep(min(max(delay, 10.0), 120.0))
+                            continue
+                        break
+                    response.raise_for_status()
+                    normalized.append(self._normalize_met_forecast(place, response.json()))
+                    last_exc = None
                     break
-                r.raise_for_status()
-                data = r.json()
-                return data if isinstance(data, list) else [data]
-            except httpx.HTTPStatusError as exc:
-                last_exc = exc
-                if exc.response.status_code == 429:
-                    continue
-                if attempt < 2:
-                    await asyncio.sleep(1.0 + attempt)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = exc
-                if attempt < 2:
-                    await asyncio.sleep(1.0 + attempt)
-        raise RuntimeError(f"open-meteo forecast failed after retries: {last_exc}")
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    if exc.response.status_code != 429 and attempt < 2:
+                        await asyncio.sleep(2.0 * (attempt + 1))
+                except (httpx.TimeoutException, httpx.TransportError, ValueError, KeyError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(2.0 * (attempt + 1))
+            if last_exc is not None:
+                raise RuntimeError(f"MET Norway forecast failed for {place.name}: {last_exc}")
+        return normalized
 
     @staticmethod
     def _parse(place: Place, d: dict) -> Weather:
