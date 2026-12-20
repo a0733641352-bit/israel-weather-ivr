@@ -529,8 +529,11 @@ class IsraelWeatherEngine:
         )
         env = os.getenv("ALLOWED_COUNTRY_CODES", "IL")
         self.allowed = {c.strip().upper() for c in (allowed_countries or env.split(",")) if c.strip()}
-        self.weather_cache: TTLCache = TTLCache(maxsize=2048, ttl=600)
-        self.records_cache: TTLCache = TTLCache(maxsize=4, ttl=600)
+        # Cache longer to reduce pressure on the free Open-Meteo endpoint.
+        self.weather_cache: TTLCache = TTLCache(maxsize=2048, ttl=1800)
+        self.records_cache: TTLCache = TTLCache(maxsize=4, ttl=1800)
+        # Serialize forecast requests: simultaneous calls must not burst the API.
+        self._weather_lock = asyncio.Lock()
         self.geo_cache: LRUCache = LRUCache(maxsize=5000)
         self.core: List[Place] = load_core_places()
         self.by_name: Dict[str, Place] = {normalize_name(p.name): p for p in self.core}
@@ -616,16 +619,37 @@ class IsraelWeatherEngine:
             "wind_speed_unit": "kmh", "temperature_unit": "celsius",
         }
         last_exc: Optional[Exception] = None
-        for _ in range(2):
+        # 429 is a rate-limit response. A 200ms retry only creates another
+        # request during the same limit window, so use bounded backoff.
+        for attempt in range(3):
             try:
                 r = await self._client.get(self.FORECAST_URL, params=params)
+                if r.status_code == 429:
+                    retry_after = r.headers.get("Retry-After")
+                    try:
+                        delay = float(retry_after) if retry_after else (2 ** (attempt + 1))
+                    except (TypeError, ValueError):
+                        delay = 2 ** (attempt + 1)
+                    last_exc = httpx.HTTPStatusError(
+                        "Open-Meteo rate limit (429)", request=r.request, response=r)
+                    if attempt < 2:
+                        await asyncio.sleep(min(max(delay, 2.0), 12.0))
+                        continue
+                    break
                 r.raise_for_status()
                 data = r.json()
                 return data if isinstance(data, list) else [data]
-            except Exception as exc:
+            except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                await asyncio.sleep(0.2)
-        raise RuntimeError(f"open-meteo forecast failed: {last_exc}")
+                if exc.response.status_code == 429:
+                    continue
+                if attempt < 2:
+                    await asyncio.sleep(1.0 + attempt)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(1.0 + attempt)
+        raise RuntimeError(f"open-meteo forecast failed after retries: {last_exc}")
 
     @staticmethod
     def _parse(place: Place, d: dict) -> Weather:
@@ -645,22 +669,24 @@ class IsraelWeatherEngine:
                        days=days)
 
     async def get_weather_many(self, places: Sequence[Place]) -> List[Weather]:
-        missing = [p for p in places if p.key not in self.weather_cache]
-        uniq = list({p.key: p for p in missing}.values())
-        chunks = [uniq[i:i + self.BATCH_SIZE] for i in range(0, len(uniq), self.BATCH_SIZE)]
+        # Keep cache lookup + fetch under one lock to prevent concurrent calls
+        # for the same uncached city from issuing duplicate API requests.
+        async with self._weather_lock:
+            missing = [p for p in places if p.key not in self.weather_cache]
+            uniq = list({p.key: p for p in missing}.values())
+            chunks = [uniq[i:i + self.BATCH_SIZE] for i in range(0, len(uniq), self.BATCH_SIZE)]
 
-        async def run(chunk: List[Place]) -> None:
-            raw = await self._request_forecast(chunk)
-            for p, d in zip(chunk, raw):
-                self.weather_cache[p.key] = self._parse(p, d)
+            # Fetch chunks sequentially instead of launching a burst of requests.
+            for chunk in chunks:
+                raw = await self._request_forecast(chunk)
+                for p, d in zip(chunk, raw):
+                    self.weather_cache[p.key] = self._parse(p, d)
 
-        if chunks:
-            await asyncio.gather(*(run(c) for c in chunks))
-        out = []
-        for p in places:
-            w = self.weather_cache[p.key]
-            out.append(w if w.place == p else Weather(**{**w.__dict__, "place": p}))
-        return out
+            out = []
+            for p in places:
+                w = self.weather_cache[p.key]
+                out.append(w if w.place == p else Weather(**{**w.__dict__, "place": p}))
+            return out
 
     async def get_weather(self, place: Place) -> Weather:
         return (await self.get_weather_many([place]))[0]
