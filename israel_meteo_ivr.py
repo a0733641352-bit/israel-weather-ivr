@@ -838,14 +838,17 @@ class HebrewTTSFormatter:
 
     @classmethod
     def current(cls, w: Weather) -> str:
+        """ניסוח תחזית קצר וברור, עם הפרדה בין נתונים לפני ההקראה."""
         today = w.days[0] if w.days else None
-        s = (f"{with_prefix(w.place.name, 'ב')} כעת {cls.degrees(w.temp)}, {cls.desc(w.code)}, "
-             f"לחות יחסית {cls.percent(w.humidity)}, {cls.wind_phrase(w.wind)}")
+        s = (f"מזג האוויר {with_prefix(w.place.name, 'ב')} כעת: "
+             f"{cls.desc(w.code)}, {cls.degrees(w.temp)}. "
+             f"לחות יחסית: {cls.percent(w.humidity)}. "
+             f"{cls.wind_phrase(w.wind)}.")
         if today:
-            s += (f", הטמפרטורה המרבית היום {cls.degrees(today.tmax)} "
-                  f"והלילה {cls.degrees(today.tmin)}")
+            s += (f" הטמפרטורה המרבית היום: {cls.degrees(today.tmax)}, "
+                  f"והלילה: {cls.degrees(today.tmin)}.")
             if today.rain is not None and today.rain >= 30:
-                s += f", סיכוי לגשם {cls.percent(today.rain)}"
+                s += f" סיכוי לגשם: {cls.percent(today.rain)}."
         return s
 
     @classmethod
@@ -853,29 +856,31 @@ class HebrewTTSFormatter:
         if len(w.days) < 2:
             return cls.current(w)
         today = w.days[0].date
-        bits = [f"תחזית ל{number_to_hebrew(min(4, len(w.days) - 1))} ימים קדימה {with_prefix(w.place.name, 'ל')}"]
+        bits = [f"תחזית מורחבת ל{number_to_hebrew(min(4, len(w.days) - 1))} ימים, {with_prefix(w.place.name, 'ל')}."]
         for d in w.days[1:5]:
             label = "מחר" if d.date == today + dt.timedelta(days=1) else f"ביום {_HEB_DAYS[d.date.weekday()]}"
-            s = (f"{label} {cls.desc(d.code)}, מינימום {cls.degrees(d.tmin)} "
-                 f"ומקסימום {cls.degrees(d.tmax)}")
+            s = (f"{label}: {cls.desc(d.code)}. "
+                 f"טמפרטורה מינימלית: {cls.degrees(d.tmin)}, "
+                 f"מקסימלית: {cls.degrees(d.tmax)}.")
             if d.rain is not None and d.rain >= 30:
-                s += f", סיכוי לגשם {cls.percent(d.rain)}"
+                s += f" סיכוי לגשם: {cls.percent(d.rain)}."
             bits.append(s)
-        return ", ".join(bits)
+        return " ".join(bits)
 
     @classmethod
     def records(cls, r: NationalRecords) -> str:
-        return (f"שיאי מזג האוויר בארץ כעת, "
-                f"היישוב החם ביותר הוא {r.hottest[0].name} עם {cls.degrees(r.hottest[1])}, "
-                f"היישוב הקר ביותר הוא {r.coldest[0].name} עם {cls.degrees(r.coldest[1])}, "
-                f"הטמפרטורה הממוצעת בארץ {cls.degrees(r.average)}, "
-                f"שיא הרוח נמדד {with_prefix(r.windiest[0].name, 'ב')} "
-                f"במהירות {cls.kmh(r.windiest[1])}")
+        return (f"שיאי מזג האוויר בארץ כעת. "
+                f"היישוב החם ביותר: {r.hottest[0].name}, {cls.degrees(r.hottest[1])}. "
+                f"היישוב הקר ביותר: {r.coldest[0].name}, {cls.degrees(r.coldest[1])}. "
+                f"הטמפרטורה הממוצעת בארץ: {cls.degrees(r.average)}. "
+                f"שיא הרוח נמדד {with_prefix(r.windiest[0].name, 'ב')}, "
+                f"במהירות {cls.kmh(r.windiest[1])}.")
 
     @classmethod
     def flash(cls, title: str, ws: Sequence[Weather]) -> str:
-        return title + ", " + ", ".join(
-            f"{with_prefix(w.place.name, 'ב')} {cls.degrees(w.temp)} {cls.desc(w.code)}" for w in ws)
+        items = [f"{with_prefix(w.place.name, 'ב')}: {cls.degrees(w.temp)}, {cls.desc(w.code)}."
+                 for w in ws]
+        return title.rstrip(" ,.") + ". " + " ".join(items)
 
 
 # ════════════════════════════════════════════════════════════════════
