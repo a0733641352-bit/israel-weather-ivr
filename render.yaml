@@ -16,7 +16,7 @@ services:
       - key: WARMUP_WHISPER
         value: "0"
       - key: ALLOWED_COUNTRY_CODES
-        value: IL
+        value: "*"
       - key: LOG_LEVEL
         value: INFO
       - key: YEMOT_TOKEN        # מספר_מערכת:סיסמה - מזינים ידנית ב-Dashboard
