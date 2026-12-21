@@ -527,7 +527,7 @@ class IsraelWeatherEngine:
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             headers={"User-Agent": "israel-weather-ivr/1.1 (https://github.com/a0733641352-bit/israel-weather-ivr)"},
         )
-        env = os.getenv("ALLOWED_COUNTRY_CODES", "IL")
+        env = os.getenv("ALLOWED_COUNTRY_CODES", "*")
         self.allowed = {c.strip().upper() for c in (allowed_countries or env.split(",")) if c.strip()}
         # MET Norway asks clients outside the Nordic region not to repeat identical requests within 3 hours.
         self.weather_cache: TTLCache = TTLCache(maxsize=2048, ttl=10800)
@@ -592,11 +592,15 @@ class IsraelWeatherEngine:
         if key in self.geo_cache:
             return self.geo_cache[key]
         try:
+            # Global search by default. Set ALLOWED_COUNTRY_CODES (e.g. IL,US,GB)
+            # to restrict results to selected countries.
             r = await self._client.get(self.GEOCODE_URL, params={
-                "name": name, "count": 10, "language": "he", "format": "json", "countryCode": "IL"})
+                "name": name, "count": 10, "language": "he", "format": "json"})
             r.raise_for_status()
-            results = [x for x in (r.json().get("results") or [])
-                       if str(x.get("country_code", "")).upper() in self.allowed]
+            raw_results = r.json().get("results") or []
+            results = (raw_results if "*" in self.allowed else
+                       [x for x in raw_results
+                        if str(x.get("country_code", "")).upper() in self.allowed])
         except Exception as exc:   # רשת - לא שומרים תוצאה שלילית ב-Cache
             log.warning("geocode failed for %r: %s", name, exc)
             return None
