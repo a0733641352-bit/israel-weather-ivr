@@ -927,17 +927,18 @@ class FreeSpeechRecognizer:
             return v
         return "ivr2:" + (v if v.startswith("/") else "/" + v)
 
-    async def download_recording(self, value: str) -> Optional[bytes]:
+    async def download_recording(self, value: str, token: Optional[str] = None) -> Optional[bytes]:
         v = (value or "").strip()
+        active_token = self.token if token is None else token
         if v.lower().startswith("http"):
             attempts = [(v, None)]
         else:
-            if not self.token:
-                log.warning("YEMOT_TOKEN לא הוגדר - אי אפשר להוריד הקלטה מימות המשיח")
+            if not active_token:
+                log.warning("Yemot token לא הוגדר - אי אפשר להוריד הקלטה מימות המשיח")
                 return None
             p = self._ivr_path(v)
             paths = [p] if p.lower().endswith(self.AUDIO_EXT) else [p, p + ".wav"]
-            attempts = [(self.DOWNLOAD_URL, {"token": self.token, "path": x}) for x in paths]
+            attempts = [(self.DOWNLOAD_URL, {"token": active_token, "path": x}) for x in paths]
         for url, params in attempts:
             try:
                 r = await self.client.get(url, params=params)
@@ -948,19 +949,21 @@ class FreeSpeechRecognizer:
                 log.warning("download recording failed: %s", exc)
         return None
 
-    async def delete_recording(self, value: str) -> None:
+    async def delete_recording(self, value: str, token: Optional[str] = None) -> None:
         """מחיקה אופציונלית (YEMOT_DELETE_RECORDINGS=1)."""
-        if os.getenv("YEMOT_DELETE_RECORDINGS") != "1" or not self.token or not value:
+        active_token = self.token if token is None else token
+        if os.getenv("YEMOT_DELETE_RECORDINGS") != "1" or not active_token or not value:
             return
         try:
             p = self._ivr_path(value)
             await self.client.get(self.FILEACTION_URL,
-                                  params={"token": self.token, "action": "delete", "what": p})
+                                  params={"token": active_token, "action": "delete", "what": p})
         except Exception:
             pass
 
-    async def transcribe_yemot(self, value: Optional[str], upload: Optional[bytes] = None) -> Optional[str]:
-        """value: נתיב הקלטה / טקסט STT מוכן. upload: קובץ שהתקבל ב-multipart."""
+    async def transcribe_yemot(self, value: Optional[str], upload: Optional[bytes] = None,
+                               token: Optional[str] = None) -> Optional[str]:
+        """value: נתיב הקלטה / טקסט STT מוכן. token מאפשר בחירת חשבון ימות לפי נתיב ה-API."""
         if upload:
             return await self.transcribe_bytes(upload)
         value = (value or "").strip()
@@ -968,8 +971,8 @@ class FreeSpeechRecognizer:
             return None
         if not self.looks_like_audio_ref(value):
             return value               # זיהוי דיבור מובנה של ימות - כבר טקסט
-        data = await self.download_recording(value)
-        asyncio.create_task(self.delete_recording(value))
+        data = await self.download_recording(value, token=token)
+        asyncio.create_task(self.delete_recording(value, token=token))
         return await self.transcribe_bytes(data) if data else None
 
     # ── תמלול ──
@@ -1153,6 +1156,10 @@ class WeatherIvrApp:
                 return s.last_response or self._menu(s)
             s.retries = 0
             handler = getattr(self, f"_on_{s.step}")
+            if s.step == "voice":
+                # הטוקן מועבר פנימית מהנתיב, ואינו מתקבל מפרמטר שהמתקשר יכול לשלוח.
+                account_token = params.get("_yemot_token")
+                return await handler(s, str(val), upload, token=account_token)
             return await handler(s, str(val), upload)
         except Exception:
             log.exception("IVR error call=%s step=%s", cid, s.step)
@@ -1250,10 +1257,11 @@ class WeatherIvrApp:
             return self._menu(s, "טרם נבחר יישוב")
         return self._menu(s)
 
-    async def _on_voice(self, s: CallSession, val: str, upload) -> str:
+    async def _on_voice(self, s: CallSession, val: str, upload,
+                        token: Optional[str] = None) -> str:
         text = None
         try:
-            text = await self.recognizer.transcribe_yemot(val, upload)
+            text = await self.recognizer.transcribe_yemot(val, upload, token=token)
         except Exception:
             log.exception("transcription failed")
         place, score = (None, 0.0)
